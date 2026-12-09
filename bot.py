@@ -12,12 +12,16 @@ from bs4 import BeautifulSoup
 URL = "https://www.inberlinwohnen.de/wohnungsfinder"
 SEEN_FILE = Path("seen.json")
 MAX_RENT = float(os.getenv("MAX_RENT", "620"))  # проверяется по Gesamtmiete
+MAX_AREA = float(os.getenv("MAX_AREA", "51"))    # макс. площадь в м²
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept-Language": "de-DE,de;q=0.9",
 }
 EXPOSE = re.compile("Expose", re.I)
+AGE_OR_SPECIAL_RE = re.compile(
+    r"\b(?:alt|alte|ältere|senioren?)\b|Wohnbedarf", re.I
+)
 
 
 def num(s):
@@ -63,6 +67,9 @@ def parse(page_html):
             kalt, nk = num(field("Kaltmiete", text)), num(field("Nebenkosten", text))
             total = (kalt + nk) if kalt is not None and nk is not None else None
 
+        area_raw = field("Wohnfläche", text)
+        area_val = num(area_raw)
+
         img = card.find("img", src=re.compile("apartments"))
         host = urlparse(link).netloc.lower()
         company = next(
@@ -77,17 +84,22 @@ def parse(page_html):
             "company": company,
             "address": field("Adresse", text) or "?",
             "rooms": field("Zimmeranzahl", text) or "?",
-            "area": field("Wohnfläche", text) or "?",
+            "area": area_raw or "?",
+            "area_val": area_val,
             "total": total,
             "wbs": wbs,
             "levels": levels,
-            "warn": bool(re.search(r"Wohnbedarf|ältere|Senior", text, re.I)),
+            "age_or_special": bool(AGE_OR_SPECIAL_RE.search(text)),
             "image": urljoin(URL, img["src"]) if img and img.get("src") else None,
         })
     return cards
 
 
 def matches(c):
+    if c["age_or_special"]:
+        return False
+    if c["area_val"] is not None and c["area_val"] > MAX_AREA:
+        return False
     if c["total"] is not None and c["total"] > MAX_RENT:
         return False
     # WBS нужен, но в описании указаны только другие уровни (140, 160...) -> мимо
@@ -104,10 +116,8 @@ def caption(c):
         f"📍 {html.escape(c['address'])}",
         f"📄 WBS: {wbs}" + (f" ({'/'.join(sorted(c['levels']))})" if c["levels"] else ""),
         f"🏢 {html.escape(c['company'])}",
+        f'🔗 <a href="{html.escape(c["link"])}">Открыть и подать заявку</a>',
     ]
-    if c["warn"]:
-        lines.append("⚠️ в описании особые условия (возраст / besonderer Wohnbedarf)")
-    lines.append(f'🔗 <a href="{html.escape(c["link"])}">Открыть и подать заявку</a>')
     return "\n".join(lines)
 
 
@@ -139,7 +149,7 @@ def main():
     print(f"parsed {len(cards)} cards")
     if not cards:
         print("0 cards parsed - site layout changed or content loaded via JS")
-        sys.exit(1)  # GitHub пришлёт письмо о падении workflow
+        sys.exit(1)
 
     seen = json.loads(SEEN_FILE.read_text()) if SEEN_FILE.exists() else []
     seen_set = set(seen)
