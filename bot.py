@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 URL = "https://www.inberlinwohnen.de/wohnungsfinder"
 SEEN_FILE = Path("seen.json")
 MAX_RENT = float(os.getenv("MAX_RENT", "620"))  # проверяется по Gesamtmiete
-MAX_AREA = float(os.getenv("MAX_AREA", "51"))    # макс. площадь в м²
+MAX_AREA = float(os.getenv("MAX_AREA", "54"))    # макс. площадь в м²
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
