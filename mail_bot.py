@@ -131,6 +131,7 @@ Achtung, typische Fallen:
 - Betreff "Bestätigung Ihrer Anfrage - Immobilienanfrage ..." MIT Text "Bitte füllen Sie das beigefügte Formular aus" / Button "Formular ausfüllen" = action (obwohl 'Bestätigung' im Betreff steht).
 - HOWOGE "Ihre Anfrage zur Immobilie ..." mit "Link zur Registrierung" und "WICHTIG! WBS-Daten angeben!" = action.
 - Nur wenn ein konkreter Termin oder eine Terminwahl vorliegt, ist es invitation.
+- Betreff "Einladung zum Besichtigungstermin - Immobilienanfrage ..." (Gewobag) mit Button "Termin wählen" = invitation. Der Termin steht oft NICHT in der Mail, sondern wird im Link gewählt: dann datetime leer lassen und in summary schreiben "Termin im Link wählen" plus wichtige Hinweise (z.B. Ausweis mitbringen, Bewerbungsunterlagen nicht nötig).
 
 Antworte NUR mit JSON:
 {"category": "...",
@@ -339,6 +340,8 @@ def build_message(res, sender, subject):
         lines.append(f"🏠 {esc(res['object'])}")
     if res.get("datetime"):
         lines.append(f"🕒 <b>{esc(fmt_dt(res['datetime']))}</b>")
+    elif cat == "invitation":
+        lines.append("🕒 <b>Termin noch nicht festgelegt: im Link auswählen/bestätigen</b>")
     if res.get("address"):
         lines.append(f"📍 {esc(res['address'])}")
     if res.get("summary") and res["summary"] != subject:
