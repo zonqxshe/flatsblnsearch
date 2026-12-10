@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -12,16 +13,13 @@ from bs4 import BeautifulSoup
 URL = "https://www.inberlinwohnen.de/wohnungsfinder"
 SEEN_FILE = Path("seen.json")
 MAX_RENT = float(os.getenv("MAX_RENT", "620"))  # проверяется по Gesamtmiete
-MAX_AREA = float(os.getenv("MAX_AREA", "54"))    # макс. площадь в м²
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept-Language": "de-DE,de;q=0.9",
 }
 EXPOSE = re.compile("Expose", re.I)
-AGE_OR_SPECIAL_RE = re.compile(
-    r"\b(?:alt|alte|ältere|senioren?)\b|Wohnbedarf", re.I
-)
+MAX_PAGES = int(os.getenv("MAX_PAGES", "5"))  # сколько страниц (по 10) просматривать за раз
 
 
 def num(s):
@@ -67,9 +65,6 @@ def parse(page_html):
             kalt, nk = num(field("Kaltmiete", text)), num(field("Nebenkosten", text))
             total = (kalt + nk) if kalt is not None and nk is not None else None
 
-        area_raw = field("Wohnfläche", text)
-        area_val = num(area_raw)
-
         img = card.find("img", src=re.compile("apartments"))
         host = urlparse(link).netloc.lower()
         company = next(
@@ -84,22 +79,17 @@ def parse(page_html):
             "company": company,
             "address": field("Adresse", text) or "?",
             "rooms": field("Zimmeranzahl", text) or "?",
-            "area": area_raw or "?",
-            "area_val": area_val,
+            "area": field("Wohnfläche", text) or "?",
             "total": total,
             "wbs": wbs,
             "levels": levels,
-            "age_or_special": bool(AGE_OR_SPECIAL_RE.search(text)),
+            "warn": bool(re.search(r"Wohnbedarf|ältere|Senior", text, re.I)),
             "image": urljoin(URL, img["src"]) if img and img.get("src") else None,
         })
     return cards
 
 
 def matches(c):
-    if c["age_or_special"]:
-        return False
-    if c["area_val"] is not None and c["area_val"] > MAX_AREA:
-        return False
     if c["total"] is not None and c["total"] > MAX_RENT:
         return False
     # WBS нужен, но в описании указаны только другие уровни (140, 160...) -> мимо
@@ -116,16 +106,46 @@ def caption(c):
         f"📍 {html.escape(c['address'])}",
         f"📄 WBS: {wbs}" + (f" ({'/'.join(sorted(c['levels']))})" if c["levels"] else ""),
         f"🏢 {html.escape(c['company'])}",
-        f'🔗 <a href="{html.escape(c["link"])}">Открыть и подать заявку</a>',
     ]
+    if c["warn"]:
+        lines.append("⚠️ в описании особые условия (возраст / besonderer Wohnbedarf)")
+    lines.append(f'🔗 <a href="{html.escape(c["link"])}">Открыть и подать заявку</a>')
     return "\n".join(lines)
+
+
+def http(method, url, retries=4, **kw):
+    """HTTP-запрос с повторами. URL в логи не пишем (в нём токен бота)."""
+    last = None
+    for i in range(retries):
+        try:
+            r = requests.request(method, url, timeout=30, **kw)
+            if r.status_code == 429:
+                try:
+                    wait = r.json().get("parameters", {}).get("retry_after", 5)
+                except Exception:
+                    wait = 5
+                time.sleep(min(wait, 30))
+                last = r
+                continue
+            if r.status_code >= 500:
+                time.sleep(2 * (i + 1))
+                last = r
+                continue
+            return r
+        except requests.RequestException as e:
+            print(f"{urlparse(url).netloc}: {e.__class__.__name__}, retry {i + 1}")
+            last = e
+            time.sleep(2 * (i + 1))
+    return last if isinstance(last, requests.Response) else None
 
 
 def telegram(method, **data):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
-    return requests.post(
-        f"https://api.telegram.org/bot{token}/{method}", data=data, timeout=30
-    )
+    return http("POST", f"https://api.telegram.org/bot{token}/{method}", data=data)
+
+
+def ok(r):
+    return r is not None and r.ok
 
 
 def send(c):
@@ -134,34 +154,77 @@ def send(c):
     if c["image"]:
         r = telegram("sendPhoto", chat_id=chat, photo=c["image"],
                      caption=cap, parse_mode="HTML")
-        if r.ok:
-            return
-        print("sendPhoto failed, fallback:", r.text[:200])
+        if ok(r):
+            return True
+        print("sendPhoto failed:", r.text[:150] if r is not None else "no response")
     r = telegram("sendMessage", chat_id=chat, text=cap, parse_mode="HTML")
-    if not r.ok:
-        print("sendMessage failed:", r.text[:200])
+    if ok(r):
+        return True
+    print("sendMessage failed:", r.text[:150] if r is not None else "no response")
+    return False
+
+
+def find_next(page_html, current_url):
+    soup = BeautifulSoup(page_html, "html.parser")
+    a = soup.find("a", rel="next")
+    if not a:
+        a = next((x for x in soup.find_all("a", href=True)
+                  if x.get_text(strip=True) == "Vor"), None)
+    return urljoin(current_url, a["href"]) if a and a.get("href") else None
+
+
+def fetch_cards(seen_set):
+    """Идём по страницам, пока не дойдём до уже виденных объявлений."""
+    cards, ids = [], set()
+    url = URL
+    pages = MAX_PAGES if seen_set else 1  # самый первый запуск: только 1 страница
+    for page in range(1, pages + 1):
+        r = http("GET", url, headers=HEADERS)
+        if not ok(r):
+            print(f"page {page}: fetch failed")
+            break
+        page_cards = parse(r.text)
+        fresh = [c for c in page_cards if c["id"] not in ids]
+        if not fresh:
+            break
+        for c in fresh:
+            ids.add(c["id"])
+            cards.append(c)
+        if any(c["id"] in seen_set for c in page_cards):
+            break  # дошли до известных объявлений
+        url = find_next(r.text, url) or f"{URL}?page={page + 1}"
+    return cards
 
 
 def main():
-    r = requests.get(URL, headers=HEADERS, timeout=30)
-    r.raise_for_status()
-    cards = parse(r.text)
-    print(f"parsed {len(cards)} cards")
-    if not cards:
-        print("0 cards parsed - site layout changed or content loaded via JS")
-        sys.exit(1)
-
     seen = json.loads(SEEN_FILE.read_text()) if SEEN_FILE.exists() else []
     seen_set = set(seen)
+
+    cards = fetch_cards(seen_set)
+    print(f"parsed {len(cards)} cards")
+    if not cards:
+        print("0 cards parsed - site layout changed, blocked, or content loaded via JS")
+        sys.exit(1)  # GitHub пришлёт письмо о падении workflow
+
     new = [c for c in cards if c["id"] not in seen_set]
     print(f"{len(new)} new")
 
+    def save():
+        SEEN_FILE.write_text(json.dumps(seen[-1000:], ensure_ascii=False, indent=0))
+
+    failed = 0
     for c in reversed(new):  # от старых к новым
         if matches(c):
-            send(c)
+            if not send(c):
+                failed += 1
+                continue  # не помечаем как виденное: повторим в следующий раз
+            time.sleep(1)  # лимит Telegram ~1 сообщение/сек
         seen.append(c["id"])
-
-    SEEN_FILE.write_text(json.dumps(seen[-1000:], ensure_ascii=False, indent=0))
+        save()
+    save()
+    if failed:
+        print(f"{failed} message(s) failed, will retry next run")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
