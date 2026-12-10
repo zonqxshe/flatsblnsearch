@@ -1,0 +1,43 @@
+name: mail-bot
+
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # nötig, um state/mail_seen.json zurückzuschreiben
+
+concurrency:
+  group: mail-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Mails verarbeiten
+        env:
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHAT_ID_EINLADUNGEN: ${{ secrets.TELEGRAM_CHAT_ID_EINLADUNGEN }}
+          TELEGRAM_CHAT_ID_BESTAETIGT: ${{ secrets.TELEGRAM_CHAT_ID_BESTAETIGT }}
+          TELEGRAM_CHAT_ID_AKTION: ${{ secrets.TELEGRAM_CHAT_ID_AKTION }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LOOKBACK_DAYS: "7"
+        run: python mail_bot.py
+      - name: State speichern
+        run: |
+          git config user.name "mail-bot"
+          git config user.email "mail-bot@users.noreply.github.com"
+          git add state/mail_seen.json
+          git diff --staged --quiet || (git commit -m "update mail state" && git pull --rebase && git push)
