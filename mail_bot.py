@@ -40,6 +40,7 @@ TARGETS = {
 }
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+DEDUPE_DAYS = int(os.getenv("DEDUPE_DAYS", "3"))
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "7"))
 SEND_CONFIRMATIONS = os.getenv("SEND_CONFIRMATIONS", "1") == "1"
 SEND_REJECTIONS = os.getenv("SEND_REJECTIONS", "0") == "1"
@@ -57,6 +58,7 @@ BAD_LINK = re.compile(
 # ---------------------------------------------------------------- Regeln (Fallback)
 # Betreff-Treffer sind eindeutig und haben Vorrang vor dem Text.
 SUBJECT_RULES = [
+    ("other", re.compile(r"registrierung auf der easysquare", re.I)),  # Info-Mail, nur Support-Link
     ("confirmation", re.compile(r"formularbestätigung|eingangsbestätigung|anfragebestätigung", re.I)),
     ("action", re.compile(r"wbs-daten|wichtig!|bitte (ergänz|vervollständig|bestätig)|registrier", re.I)),
     ("invitation", re.compile(r"einladung|besichtigungstermin|terminvorschlag", re.I)),
@@ -122,7 +124,7 @@ Ordne die Mail GENAU einer Kategorie zu:
 - action: Die Person muss noch etwas tun, damit die Anfrage zählt: Formular ausfüllen, in der App registrieren, WBS-Daten/"Meine Daten" eintragen, E-Mail-Adresse bestätigen, Unterlagen hochladen.
 - confirmation: Die Anfrage bzw. das ausgefüllte Formular ist eingegangen; nichts mehr zu tun. Wichtig: das gilt auch, wenn im Text steht, dass vielleicht später ein Besichtigungstermin angeboten wird.
 - rejection: Absage / Wohnung vergeben.
-- other: Werbung, Newsletter, Sicherheitsmails, Tipps.
+- other: Werbung, Newsletter, Sicherheitsmails, Tipps, reine Info-Mails ohne Aufgabe (z.B. "Registrierung auf der easysquare Plattform" mit nur einem Support-Link).
 
 Achtung, typische Fallen:
 - Betreff "Formularbestätigung - Immobilienanfrage ..." (Dank fürs Ausfüllen) = confirmation.
@@ -210,13 +212,18 @@ def html_to_text(src):
 
 
 ANCHORS = {}  # url -> sichtbarer Linktext der zuletzt gelesenen Mail
-ACTION_ANCHOR = re.compile(r"formular|registrier|meine daten|wbs|bestätig|termin|zusag", re.I)
+ACTION_ANCHORS = [  # höchste Priorität zuerst
+    re.compile(r"formular ausfüllen|zum formular", re.I),
+    re.compile(r"registrier|meine daten|anfrage bestätigen|termin|zusag", re.I),
+    re.compile(r"formular|bestätig|wbs", re.I),
+]
 
 
 def pick_action_link(links):
-    for l in links:
-        if ACTION_ANCHOR.search(ANCHORS.get(l, "")):
-            return l
+    for rx in ACTION_ANCHORS:
+        for l in links:
+            if rx.search(ANCHORS.get(l, "")):
+                return l
     return ""
 
 
@@ -270,7 +277,17 @@ def load_state():
     return {"seen": [], "stats": {"total": 0, "days": {}}}
 
 
+def dedupe_key(sender, subject):
+    """Gleicher Absender + gleicher Betreff = dieselbe Mail (z.B. HOWOGE schickt sie mehrfach)."""
+    dom = re.search(r"@([\w.-]+)", sender or "")
+    norm = re.sub(r"\s+", " ", subject.lower()).strip()
+    return hashlib.sha256(f"{dom.group(1) if dom else sender}|{norm}".encode()).hexdigest()[:12]
+
+
 def save_state(state):
+    rec = state.setdefault("recent", {})
+    for k in [k for k, d in rec.items() if (dt.date.today() - dt.date.fromisoformat(d)).days > 10]:
+        del rec[k]
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     state["seen"] = state["seen"][-3000:]
     days = state.setdefault("stats", {"total": 0, "days": {}})["days"]
@@ -386,6 +403,16 @@ def main():
         res = classify(subject, sender, date, body, links)
         print(f"- [{res['category']:<12}] ({res['source']}) {subject[:70]}")
         r = route(res)
+        if res["category"] == "action":
+            rec = state.setdefault("recent", {})
+            dk = dedupe_key(sender, subject)
+            last = rec.get(dk)
+            if last and (dt.date.today() - dt.date.fromisoformat(last)).days < DEDUPE_DAYS:
+                print("  Duplikat -> übersprungen")
+                seen.add(key)
+                state["seen"].append(key)
+                continue
+            rec[dk] = dt.date.today().isoformat()
         try:
             if res["category"] == "confirmation":
                 st = state.setdefault("stats", {"total": 0, "days": {}})
