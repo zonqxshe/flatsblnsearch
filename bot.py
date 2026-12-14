@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 
 URL = "https://www.inberlinwohnen.de/wohnungsfinder"
 SEEN_FILE = Path("seen.json")
-MAX_RENT = float(os.getenv("MAX_RENT", "620"))  # проверяется по Gesamtmiete
+MAX_RENT = float(os.getenv("MAX_RENT", "650"))  # проверяется по Gesamtmiete
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -20,7 +20,7 @@ HEADERS = {
 }
 EXPOSE = re.compile("Expose", re.I)
 MAX_PAGES = int(os.getenv("MAX_PAGES", "5"))  # сколько страниц (по 10) просматривать за раз
-
+FULL_SCAN = os.getenv("FULL_SCAN") == "1"  # разовый проход по всему сайту
 
 def num(s):
     m = re.search(r"[\d.,]+", s or "")
@@ -28,11 +28,19 @@ def num(s):
         return None
     return float(m.group(0).replace(".", "").replace(",", "."))
 
-
 def field(label, text):
     m = re.search(rf"{label}:\s*([^\n]+)", text)
     return m.group(1).strip() if m else None
 
+def wbs_levels(text):
+    """Все уровни WBS из текста объявления: {'100', '140', ...}."""
+    levels = set()
+    for m in re.finditer(r"WBS[\s:\-]*((?:\d{3}(?!\d)\s*%?\*?\s*(?:/|,|\+|&|oder|bis|und|-|–)?\s*(?:WBS\s*)?)+)", text, re.I):
+        levels |= set(re.findall(r"\d{3}", m.group(1)))
+    levels |= set(re.findall(r"(?<!\d)(\d{3})\s*%?(?:er)?[ \t\-]*WBS", text, re.I))
+    if re.search(r"(bis\s+WBS|WBS\s+bis)\s*\d{3}", text, re.I):
+        levels.add("100")
+    return levels
 
 def parse(page_html):
     soup = BeautifulSoup(page_html, "html.parser")
@@ -54,11 +62,7 @@ def parse(page_html):
         else:
             wbs = "unknown"
 
-        # уровни WBS из описания (например "WBS 100/ 140")
-        desc = " ".join(
-            l for l in text.split("\n") if "WBS" in l and not l.startswith("WBS:")
-        )
-        levels = set(re.findall(r"\b(\d{3})\b", desc))
+        levels = wbs_levels(text)
 
         total = num(field("Gesamtmiete", text))
         if total is None:
@@ -88,15 +92,13 @@ def parse(page_html):
         })
     return cards
 
-
 def matches(c):
     if c["total"] is not None and c["total"] > MAX_RENT:
         return False
-    # WBS нужен, но в описании указаны только другие уровни (140, 160...) -> мимо
-    if c["wbs"] == "yes" and c["levels"] and "100" not in c["levels"]:
+    # WBS нужен, но указаны только другие уровни (140, 160, 180...) -> мимо
+    if c["wbs"] != "no" and c["levels"] and "100" not in c["levels"]:
         return False
     return True
-
 
 def caption(c):
     wbs = {"yes": "✅ нужен", "no": "❌ не нужен", "unknown": "❓ неизвестно"}[c["wbs"]]
@@ -111,7 +113,6 @@ def caption(c):
         lines.append("⚠️ в описании особые условия (возраст / besonderer Wohnbedarf)")
     lines.append(f'🔗 <a href="{html.escape(c["link"])}">Открыть и подать заявку</a>')
     return "\n".join(lines)
-
 
 def http(method, url, retries=4, **kw):
     """HTTP-запрос с повторами. URL в логи не пишем (в нём токен бота)."""
@@ -138,15 +139,12 @@ def http(method, url, retries=4, **kw):
             time.sleep(2 * (i + 1))
     return last if isinstance(last, requests.Response) else None
 
-
 def telegram(method, **data):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     return http("POST", f"https://api.telegram.org/bot{token}/{method}", data=data)
 
-
 def ok(r):
     return r is not None and r.ok
-
 
 def send(c):
     chat = os.environ["TELEGRAM_CHAT_ID"]
@@ -163,7 +161,6 @@ def send(c):
     print("sendMessage failed:", r.text[:150] if r is not None else "no response")
     return False
 
-
 def find_next(page_html, current_url):
     soup = BeautifulSoup(page_html, "html.parser")
     a = soup.find("a", rel="next")
@@ -172,12 +169,14 @@ def find_next(page_html, current_url):
                   if x.get_text(strip=True) == "Vor"), None)
     return urljoin(current_url, a["href"]) if a and a.get("href") else None
 
-
 def fetch_cards(seen_set):
-    """Идём по страницам, пока не дойдём до уже виденных объявлений."""
+    """Идём по страницам, пока не дойдём до уже виденных объявлений (FULL_SCAN: по всем)."""
     cards, ids = [], set()
     url = URL
-    pages = MAX_PAGES if seen_set else 1  # самый первый запуск: только 1 страница
+    if FULL_SCAN:
+        pages = 70
+    else:
+        pages = MAX_PAGES if seen_set else 1  # самый первый запуск: только 1 страница
     for page in range(1, pages + 1):
         r = http("GET", url, headers=HEADERS)
         if not ok(r):
@@ -190,11 +189,10 @@ def fetch_cards(seen_set):
         for c in fresh:
             ids.add(c["id"])
             cards.append(c)
-        if any(c["id"] in seen_set for c in page_cards):
+        if not FULL_SCAN and any(c["id"] in seen_set for c in page_cards):
             break  # дошли до известных объявлений
         url = find_next(r.text, url) or f"{URL}?page={page + 1}"
     return cards
-
 
 def main():
     seen = json.loads(SEEN_FILE.read_text()) if SEEN_FILE.exists() else []
@@ -210,7 +208,7 @@ def main():
     print(f"{len(new)} new")
 
     def save():
-        SEEN_FILE.write_text(json.dumps(seen[-1000:], ensure_ascii=False, indent=0))
+        SEEN_FILE.write_text(json.dumps(seen[-2000:], ensure_ascii=False, indent=0))
 
     failed = 0
     for c in reversed(new):  # от старых к новым
@@ -218,14 +216,13 @@ def main():
             if not send(c):
                 failed += 1
                 continue  # не помечаем как виденное: повторим в следующий раз
-            time.sleep(1)  # лимит Telegram ~1 сообщение/сек
+            time.sleep(3)  # лимит Telegram в группе ~20 сообщений/мин
         seen.append(c["id"])
         save()
     save()
     if failed:
         print(f"{failed} message(s) failed, will retry next run")
         sys.exit(1)
-
 
 if __name__ == "__main__":
     main()
